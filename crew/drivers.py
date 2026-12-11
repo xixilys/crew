@@ -1,4 +1,4 @@
-"""Multi-agent process drivers (claude, codex, agy, pi, mock) + SSH remote execution + stream parser."""
+"""Multi-agent process drivers (claude, codex, agy, pi, dsh, mock) + SSH remote execution + stream parser."""
 from __future__ import annotations
 
 import json
@@ -12,10 +12,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import channels, hooks
-from .state import CrewError, Swarm, is_pid_alive, now, utc
+from . import channels, hooks, quota
+from .state import CrewError, Swarm, is_pid_alive, now, utc, write_atomic
 
-SUPPORTED_AGENTS = ("claude", "codex", "agy", "pi", "mock")
+SUPPORTED_AGENTS = ("claude", "codex", "agy", "pi", "dsh", "mock")
 REMOTE_PATH_PREFIX = "$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 
@@ -218,6 +218,50 @@ def parse_stream_line(agent: str, line: str) -> dict[str, Any] | None:
                     out["final_text"] = txt[:1200]
                     out.setdefault("events", []).append({"type": "text", "text": txt[:800]})
 
+    elif agent == "dsh":
+        if obj.get("sessionId") or obj.get("session_id"):
+            out["session_id"] = obj.get("sessionId") or obj.get("session_id")
+        ev_type = obj.get("type", "")
+        if ev_type == "text" and obj.get("text"):
+            out["text_delta"] = str(obj["text"])
+        elif ev_type in ("tool_call", "tool_use", "tool_start", "tool_execution_start"):
+            inp = obj.get("input") or obj.get("args") or {}
+            summary = (
+                inp.get("command") or inp.get("file_path") or inp.get("path") or str(inp)
+                if isinstance(inp, dict) else str(inp)
+            )
+            out.setdefault("events", []).append({
+                "type": "tool",
+                "name": str(obj.get("toolName") or obj.get("name") or "tool"),
+                "summary": str(summary)[:160],
+            })
+        elif ev_type == "status":
+            phase = obj.get("phase")
+            if phase == "step_end":
+                usage = obj.get("usage") or {}
+                if usage:
+                    in_tok = int(usage.get("inputTokens", usage.get("input_tokens", 0)))
+                    cached = int(usage.get("cachedInputTokens", usage.get("cacheReadTokens", usage.get("cached_tokens", 0))))
+                    out["usage_delta"] = {
+                        "input_tokens": in_tok,
+                        "cached_tokens": cached,
+                        "output_tokens": int(usage.get("outputTokens", usage.get("output_tokens", 0))),
+                    }
+            elif phase == "turn_end":
+                reason = obj.get("reason") or {}
+                if isinstance(reason, dict) and reason.get("kind") == "error":
+                    err = reason.get("error") or reason
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    out.setdefault("events", []).append({"type": "error", "text": str(msg or "dsh turn error")[:500]})
+        elif ev_type == "final":
+            if obj.get("text"):
+                out["final_text"] = str(obj["text"])[:1200]
+            reason = obj.get("reason") or {}
+            if isinstance(reason, dict) and reason.get("kind") == "error":
+                err = reason.get("error") or reason
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                out.setdefault("events", []).append({"type": "error", "text": str(msg or "dsh error")[:500]})
+
     elif agent == "mock":
         if obj.get("session_id"):
             out["session_id"] = obj["session_id"]
@@ -329,6 +373,22 @@ def build_local_invocation(
         argv.append(prompt)
         return argv, env, None
 
+    if agent == "dsh":
+        policy = quota.load_policy(sw.root)
+        patch_arg, patch_yaml = _resolve_dsh_patch(model, effort, policy)
+        argv = ["dsh", "--profile", "headless"]
+        if patch_arg:
+            argv += ["--patch", patch_arg]
+        elif patch_yaml:
+            patch_path = sw.hooks_dir / f"{name}-dsh.yml"
+            write_atomic(patch_path, patch_yaml)
+            argv += ["--patch", str(patch_path)]
+        argv += ["--json", "--permission-mode", "danger-full-access", "--approval-policy", "never"]
+        if session_id:
+            argv += ["--session-id", session_id]
+        argv.append(prompt)
+        return argv, env, None
+
     if agent == "mock":
         mock_script = os.environ.get("CREW_MOCK_WORKER")
         if mock_script:
@@ -415,6 +475,21 @@ def build_remote_ssh_invocation(
         if session_id:
             inner += ["--session-id", session_id]
         inner.append(prompt)
+    elif agent == "dsh":
+        policy = quota.load_policy(sw.root)
+        patch_arg, patch_yaml = _resolve_dsh_patch(model, effort, policy)
+        inner = ["dsh", "--profile", "headless"]
+        remote_patch_prep = ""
+        if patch_arg:
+            inner += ["--patch", patch_arg]
+        elif patch_yaml:
+            rpatch = f"/tmp/crew-dsh-{sw.sid[:8]}-{name}.yml"
+            remote_patch_prep = f"printf %s {shlex.quote(patch_yaml)} > {shlex.quote(rpatch)} && "
+            inner += ["--patch", rpatch]
+        inner += ["--json", "--permission-mode", "danger-full-access", "--approval-policy", "never"]
+        if session_id:
+            inner += ["--session-id", session_id]
+        inner.append(prompt)
     elif agent == "mock":
         code = (
             "import json, os, socket, sys; "
@@ -427,8 +502,34 @@ def build_remote_ssh_invocation(
 
     exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in remote_env.items())
     cd_part = f"cd {shlex.quote(remote_cwd)} && " if remote_cwd else ""
-    remote_cmd = f'export PATH="{REMOTE_PATH_PREFIX}:$PATH" {exports}; {cd_part}exec {shlex.join(inner)}'
+    prep = locals().get("remote_patch_prep", "")
+    remote_cmd = f'export PATH="{REMOTE_PATH_PREFIX}:$PATH" {exports}; {cd_part}{prep}exec {shlex.join(inner)}'
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_cmd]
+
+
+def _resolve_dsh_patch(model: str | None, effort: str | None, policy: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return (existing_patch_path, generated_patch_yaml) for dsh headless model/effort overrides."""
+    raw_model = (model or "").strip()
+    if raw_model and raw_model.endswith((".yml", ".yaml")):
+        return raw_model, None
+    provider = (policy.get("dsh_provider") or os.environ.get("CREW_DSH_PROVIDER") or "").strip()
+    eff_model = raw_model or (policy.get("dsh_default_model") or os.environ.get("CREW_DSH_MODEL") or "").strip()
+    if eff_model == "dsh":
+        eff_model = (policy.get("dsh_default_model") or os.environ.get("CREW_DSH_MODEL") or "").strip()
+    if "::" in eff_model:
+        provider, eff_model = [x.strip() for x in eff_model.split("::", 1)]
+    elif ":" in eff_model:
+        provider, eff_model = [x.strip() for x in eff_model.split(":", 1)]
+    if not provider and not eff_model and not effort:
+        return None, None
+    lines = ["- id: agent-default-model", "  config:"]
+    if provider:
+        lines.append(f"    provider: {provider}")
+    if eff_model:
+        lines.append(f"    model: {eff_model}")
+    if effort:
+        lines.append(f"    reasoningEffort: {effort}")
+    return None, "\n".join(lines) + "\n"
 
 
 def spawn_worker_runner(root: Path, sid: str, name: str, *, wake_reason: str | None = None) -> int:
@@ -471,7 +572,7 @@ def run_worker_loop(root: Path, sid: str, name: str, initial_reason: str | None 
             title, members = sw.load_members()
             rt = sw.load_runtime()
             m_rt = rt.setdefault("members", {})
-            if name not in members or members[name].get("killed"):
+            if name not in members or members[name].get("killed") or members[name].get("archived"):
                 return 0
             member = members[name]
             info = m_rt.setdefault(name, {})
@@ -486,6 +587,7 @@ def run_worker_loop(root: Path, sid: str, name: str, initial_reason: str | None 
             info["last_error"] = None
             info["started_at"] = info.get("started_at") or utc()
             info["turn_started_at"] = utc()
+            info["last_event_at"] = now()
             member["wake_mode"] = "working"
 
             agent = info.get("agent", "claude")
@@ -505,14 +607,14 @@ def run_worker_loop(root: Path, sid: str, name: str, initial_reason: str | None 
                 ch_list = member.get("channels") or []
                 home_ch = ch_list[0] if ch_list else None
                 prompt = worker_system_context(name, sid, brief, brief_seq, home_ch, copy_info)
-                # Mark initial inbox messages read if backend doesn't have PreInvocation hooks (pi/mock/remote)
-                if agent in ("pi", "mock") or host != "local":
+                # Mark initial inbox messages read if backend doesn't have PreInvocation hooks (pi/dsh/mock/remote)
+                if agent in ("pi", "dsh", "mock") or host != "local":
                     pend = sw.pending_inbox(member["conversation_id"])
                     if pend:
                         sw.mark_inbox_read(member["conversation_id"], [m["id"] for m in pend])
             else:
                 prompt = wake_prompt(name, head, member.get("last_read_seq", 0), reason=reason)
-                if agent in ("pi", "mock") or host != "local":
+                if agent in ("pi", "dsh", "mock") or host != "local":
                     pend = sw.pending_inbox(member["conversation_id"])
                     if pend:
                         sw.mark_inbox_read(member["conversation_id"], [m["id"] for m in pend])
@@ -604,6 +706,7 @@ def run_worker_loop(root: Path, sid: str, name: str, initial_reason: str | None 
 
             sw.logs_dir.mkdir(parents=True, exist_ok=True)
             last_flush = time.time()
+            last_raw_hb = time.time()
             with sw.raw_log(name).open("a", encoding="utf-8") as raw_f:
                 assert proc.stdout is not None
                 for line in proc.stdout:
@@ -611,6 +714,12 @@ def run_worker_loop(root: Path, sid: str, name: str, initial_reason: str | None 
                     raw_f.flush()
                     parsed = parse_stream_line(agent, line)
                     if not parsed:
+                        if time.time() - last_raw_hb >= 10.0:
+                            last_raw_hb = time.time()
+                            with sw.lock():
+                                rt = sw.load_runtime()
+                                rt.setdefault("members", {}).setdefault(name, {})["last_event_at"] = now()
+                                sw.save_runtime(rt)
                         continue
                     if parsed.get("session_id"):
                         captured_sid = parsed["session_id"]
@@ -743,11 +852,12 @@ def run_worker_loop(root: Path, sid: str, name: str, initial_reason: str | None 
                 if any(k in last_error.lower() for k in ("resource_exhausted", "429", "quota", "rate limit")):
                     info["quota_out_at"] = sw.head()
 
-            if member.get("killed") or rc != 0:
-                notify_target = rt.get("notify_orca") if (rc != 0 and not member.get("killed")) else None
+            if member.get("killed") or member.get("archived") or rc != 0:
+                stopped = bool(member.get("killed") or member.get("archived"))
+                notify_target = rt.get("notify_orca") if (rc != 0 and not stopped) else None
                 info["in_run"] = False
                 info["runner_pid"] = None
-                if not member.get("killed"):
+                if not stopped:
                     member["wake_mode"] = "mentions"
                     member["wait_since"] = member.get("last_read_seq", 0)
                 sw.save_members(title, members)

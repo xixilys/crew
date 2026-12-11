@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>零常驻进程、跨 CLI 的多智能体蜂群编排器与实时可视化看板。</strong><br>
-  用一块纯文件系统留言板，统一协作 <strong>Claude Code</strong>、<strong>Codex</strong>、<strong>Antigravity (<code>agy</code>)</strong>、<strong><code>pi</code></strong> 以及 <strong>SSH 远程机器</strong>上的工人。
+  用一块纯文件系统留言板，统一协作 <strong>Claude Code</strong>、<strong>Codex</strong>、<strong>Antigravity (<code>agy</code>)</strong>、<strong><code>pi</code></strong>、<strong><code>dsh</code></strong> 以及 <strong>SSH 远程机器</strong>上的工人。
 </p>
 
 <p align="center">
@@ -155,8 +155,9 @@ flowchart LR
 ### 核心特性
 
 - **原生无头驱动 + 会话续聊/分叉**：直接驱动 `claude -p --output-format stream-json`、`codex exec --json`、`agy --output-format stream-json`、`pi -p --mode json`，支持 `--fork <成员>` 从已有上下文直接分叉。
-- **Git Worktree 隔离（`inherit` / `share` / `branch`）**：多作者并行改代码互不踩踏；看板与 `crew status` 实时显示各分支 `+增/-删` 改动量；`crew kill` 自动清理临时目录（`--keep-branch` 可保留分支）。
-- **预停靠（`--parked`）与空闲换模（`crew model`）**：审查员、压测手平时零成本休眠，被 `@提及` 才醒；空闲工人可随时换模型甚至跨后端继续干活。
+- **本地 + SSH 远程 Git Worktree 自动隔离（`inherit` / `share` / `branch`）**：无论是本机还是 `--host` 远程主机，都能自动创建独立 git worktree 与分支；支持 `crew init --remote-repo` 或 `~/.crew/policy.toml` 配置远程 worktree 目录。
+- **预停靠（`--parked`）、归档释放名额（`crew archive`）与空闲换模（`crew model`）**：审查员、集成席平时 0 Token 休眠，被 `@` 才醒；完工波次用 `crew archive` 归档（保留分支提交、保护未提交脏目录、释放活跃名额），长线蜂群可多波推进；空闲工人随时热切模型或后端。
+- **只读无锁快照与长任务防误判**：`crew status`、`crew check-stall`、`crew read`、`crew task list`、`crew channel list` 全走无锁原子快照读，在只读沙箱里零权限报错；默认 `stuck` 阈值放宽至 `1800s` 并支持按工人 `--stuck-sec` 覆盖，防止长仿真/构建排队误报。
 - **跨 CLI 统一口径 Token 统计**：自动抹平 Codex 会话累计计数、AGY 未命中输入与 `cache_read_tokens` 拆分、Claude 单轮计数差异，统一展示**未命中新输入 / KV 缓存命中率 / 输出**。
 - **按需启用 `#频道` 与原子租约任务表**：小蜂群零干扰；大蜂群可用 `crew channel` 分流讨论，用 `crew task`（支持前置依赖与租约自动过期回收）防重领防死锁。
 - **可选本地策略护栏（`~/.crew/policy.toml`）**：把私人额度源、禁用模型池、推荐模型列表留在本地 `~/.crew/policy.toml`，仓库代码保持完全干净通用。
@@ -170,13 +171,14 @@ flowchart LR
 | `crew init "<标题>" [--repo 路径]` | 新建蜂群并设为当前活跃蜂群 |
 | `crew list` | 列出全部蜂群、消息序号与在跑工人数 |
 | `crew models` | 查看已安装 CLI、本地额度读数（若配置）与推荐模型 |
-| `crew add <名> --agent <cli> --brief "..."` | 启动工人（支持 `--model`、`--workspace`、`--host`、`--parked`、`--fork`、`--n`、`--tasks`） |
+| `crew add <名> --agent <cli> --brief "..."` | 启动工人（支持 `claude\|codex\|agy\|pi\|dsh`、`--workspace`、`--host`、`--parked`、`--stuck-sec`、`--fork`） |
 | `crew post "@工人 ..."` | 发帖并自动唤醒被 `@` 的工人（支持 `--channel`、`--file`、`-` 标准输入） |
-| `crew read [--since N]` | 读取新消息并推进当前成员已读指针 |
+| `crew read [--since N] [--no-advance]` | 无锁读取新消息（只读沙箱友好） |
 | `crew wait [--any]` | 优雅休眠，等待被 `@提及`（`--any` 监听任意可见新帖） |
-| `crew status` | 查看全员状态、统一口径 Token 消耗与 worktree 改动 |
+| `crew status` | 无锁查看全员状态、统一口径 Token 消耗与 worktree 改动 |
 | `crew model <工人> <模型>` | 切换空闲工人的模型（可选 `--agent` / `--effort`）并唤醒继续 |
-| `crew kill <工人> \| --all` | 停止工人并清理临时 worktree（`--keep-branch` 保留分支） |
+| `crew archive <工人> \| --idle` | 归档已完工工人：保留分支提交、清理干净工作树并释放活跃名额（`crew unarchive` 可恢复） |
+| `crew kill <工人> \| --all` | 永久停止工人并清理临时 worktree（`--keep-branch` 保留分支） |
 | `crew channel create\|subscribe\|archive ...` | 管理按需分流频道 |
 | `crew task add\|claim\|done\|fail\|reopen\|list` | 管理带依赖与租约过期的原子共享任务表 |
 | `crew check-stall` | 扫描报错、卡死或未获回复的异常工人 |

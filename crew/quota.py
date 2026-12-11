@@ -83,7 +83,7 @@ def check_safety(
                 raise CrewError(f"model {model!r} on {host}/{agent} is excluded by policy.toml ({rule})")
 
     if policy.get("deepseek_beijing_offpeak"):
-        if mod.startswith("deepseek/") or (ag == "pi" and "deepseek" in mod):
+        if ag == "dsh" or mod.startswith("deepseek/") or "deepseek" in mod:
             op = deepseek_offpeak()
             if not op["offpeak"] and not os.environ.get("CREW_ALLOW_DEEPSEEK_PEAK"):
                 raise CrewError(
@@ -99,7 +99,7 @@ def _read_json(path: Path, default: Any) -> Any:
 
 
 def detect_installed_backends() -> dict[str, bool]:
-    return {cmd: bool(shutil.which(cmd)) for cmd in ("claude", "codex", "agy", "pi", "ssh")}
+    return {cmd: bool(shutil.which(cmd)) for cmd in ("claude", "codex", "agy", "pi", "dsh", "ssh")}
 
 
 def read_live_quotas(
@@ -231,6 +231,7 @@ def read_live_quotas(
         "codex": ["o3", "gpt-5-codex"],
         "agy": ["gemini-2.5-pro", "gemini-2.5-flash"],
         "pi": ["deepseek/deepseek-chat", "openai/gpt-4.1", "anthropic/claude-sonnet-4-5"],
+        "dsh": ["deepseek/deepseek-flash"],
     }
     return {
         "updated_at": datetime.fromtimestamp(ts_now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

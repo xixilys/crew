@@ -72,10 +72,19 @@ def data_dir() -> Path:
 
 
 def read_json(path: Path, default: Any) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return default
+    for attempt in range(2):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return default
+        except json.JSONDecodeError:
+            if attempt == 0:
+                time.sleep(0.01)
+                continue
+            return default
+        except OSError:
+            return default
+    return default
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -163,7 +172,10 @@ def list_swarms(root: Path | None = None) -> list[dict[str, Any]]:
             except (OSError, json.JSONDecodeError):
                 pass
         members = mdoc.get("members", {})
-        live = sum(1 for n, m in members.items() if n != "coordinator" and not m.get("killed"))
+        live = sum(
+            1 for n, m in members.items()
+            if n != "coordinator" and not m.get("killed") and not m.get("archived")
+        )
         mtime = max(
             mfile.stat().st_mtime,
             bfile.stat().st_mtime if bfile.is_file() else 0.0,

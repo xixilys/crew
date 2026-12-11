@@ -266,6 +266,27 @@ class CrewHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(res)
                 return
+            if path == "/api/member/archive":
+                res = engine.archive_worker(
+                    self.server.crew_root,
+                    sid,
+                    "human",
+                    str(body.get("name") or ""),
+                    archive_idle=bool(body.get("idle", False)),
+                    keep_worktree=bool(body.get("keep_worktree", False)),
+                    force=bool(body.get("force", False)),
+                )
+                self._send_json(res)
+                return
+            if path == "/api/member/unarchive":
+                res = engine.unarchive_worker(
+                    self.server.crew_root,
+                    sid,
+                    "human",
+                    str(body.get("name") or ""),
+                )
+                self._send_json(res)
+                return
             if path == "/api/task":
                 res = engine.task_op(
                     self.server.crew_root,
@@ -337,6 +358,9 @@ def stop_ui_bg(root: Path) -> dict[str, Any]:
         os.kill(int(st["pid"]), signal.SIGTERM)
     except OSError:
         pass
+    deadline = time.time() + 2.5
+    while time.time() < deadline and is_pid_alive(int(st["pid"])):
+        time.sleep(0.05)
     _ui_state_path(root).unlink(missing_ok=True)
     return {"stopped": True, "pid": st["pid"], "url": st["url"]}
 

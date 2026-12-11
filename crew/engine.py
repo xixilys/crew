@@ -23,6 +23,19 @@ from .state import (
 MAX_LIVE_WORKERS = int(os.environ.get("CREW_MAX_LIVE", "12"))
 MAX_NESTING_DEPTH = int(os.environ.get("CREW_MAX_DEPTH", "2"))
 DEFAULT_READ_BUDGET = int(os.environ.get("CREW_READ_BUDGET", "180000"))
+DEFAULT_STUCK_SEC = int(os.environ.get("CREW_STUCK_SEC", "1800"))
+
+
+def _default_stuck_sec(root: Path | None = None) -> int:
+    if os.environ.get("CREW_STUCK_SEC"):
+        return int(os.environ["CREW_STUCK_SEC"])
+    pol = quota.load_policy(root)
+    if pol.get("stuck_sec"):
+        try:
+            return max(60, int(pol["stuck_sec"]))
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_STUCK_SEC
 
 
 def _require_swarm(root: Path, sid: str) -> Swarm:
@@ -32,15 +45,18 @@ def _require_swarm(root: Path, sid: str) -> Swarm:
     return sw
 
 
-def _derive_status(name: str, member: dict[str, Any], info: dict[str, Any]) -> str:
+def _derive_status(name: str, member: dict[str, Any], info: dict[str, Any], *, stuck_sec: int = DEFAULT_STUCK_SEC) -> str:
     if member.get("killed"):
         return "killed"
+    if member.get("archived"):
+        return "archived"
     if name == "coordinator":
         return "waiting" if member.get("wake_mode") in ("mentions", "anything") else "working"
     runner_alive = is_pid_alive(info.get("runner_pid"))
     if runner_alive:
+        eff_stuck = int(info.get("stuck_sec") or stuck_sec)
         last_ev = info.get("last_event_at")
-        if last_ev and now() - float(last_ev) > 600:
+        if eff_stuck > 0 and last_ev and now() - float(last_ev) > eff_stuck:
             return "stuck"
         return "working"
     if info.get("quota_out_at") is not None:
@@ -105,6 +121,7 @@ def init_swarm(
     title: str = "",
     *,
     repo: str | None = None,
+    remote_repo: str | None = None,
     model: str = "coordinator",
     swarm_id: str | None = None,
     notify_orca: str | None = None,
@@ -116,13 +133,18 @@ def init_swarm(
         if sw.exists():
             raise CrewError(f"swarm {sid!r} already exists")
         sw.create(model=model, title=title, repo=resolved_repo)
-        if notify_orca:
+        if notify_orca or remote_repo:
             rt = sw.load_runtime()
-            rt["notify_orca"] = notify_orca.strip()
+            if notify_orca:
+                rt["notify_orca"] = notify_orca.strip()
+            if remote_repo:
+                rt["remote_repo"] = remote_repo.strip()
             sw.save_runtime(rt)
     res: dict[str, Any] = {"status": "created", "swarm_id": sid, "title": title, "repo": resolved_repo, "dir": str(sw.dir)}
     if notify_orca:
         res["notify_orca"] = notify_orca.strip()
+    if remote_repo:
+        res["remote_repo"] = remote_repo.strip()
     return res
 
 
@@ -187,6 +209,7 @@ def add_worker(
     no_launch: bool = False,
     parked: bool = False,
     remote_cwd: str | None = None,
+    stuck_sec: int | None = None,
 ) -> dict[str, Any]:
     if agent not in drivers.SUPPORTED_AGENTS:
         raise CrewError(f"unknown agent {agent!r}; supported: {', '.join(drivers.SUPPORTED_AGENTS)}")
@@ -221,17 +244,24 @@ def add_worker(
         if caller_depth + 1 > MAX_NESTING_DEPTH:
             raise CrewError(f"nesting depth limit ({MAX_NESTING_DEPTH}) reached; ask @coordinator to add workers")
 
-        live = sum(1 for mn, mm in members.items() if mn != "coordinator" and not mm.get("killed"))
+        live = sum(
+            1 for mn, mm in members.items()
+            if mn != "coordinator" and not mm.get("killed") and not mm.get("archived")
+        )
         if live + len(names) > MAX_LIVE_WORKERS:
             raise CrewError(
-                f"cannot add {len(names)} worker(s): swarm already has {live} live worker(s) (limit {MAX_LIVE_WORKERS}); "
-                "kill finished workers first"
+                f"cannot add {len(names)} worker(s): swarm already has {live} active worker(s) (limit {MAX_LIVE_WORKERS}); "
+                "archive finished workers (`crew archive <name>` or `crew archive --idle`) or kill them first"
             )
 
         for mn in names:
             if mn in members:
                 if members[mn].get("killed"):
                     raise CrewError(f"{mn!r} was killed and cannot be revived; pick a new worker name")
+                if members[mn].get("archived"):
+                    raise CrewError(
+                        f"{mn!r} is archived; pick a new wave name (e.g. {mn}-2) or run `crew unarchive {mn}`"
+                    )
                 raise CrewError(f"swarm already has a member named {mn!r}")
 
         # Validate channels if specified
@@ -258,12 +288,18 @@ def add_worker(
                 soft_fork_prefix = _build_soft_fork_context(sw, fork_from, fork_src_info) + "\n\n"
 
         repo_path = rt.get("repo") or os.getcwd()
+        policy = quota.load_policy(root)
+        host_cfg = (policy.get("hosts") or {}).get(host, {}) if isinstance(policy.get("hosts"), dict) else {}
+        remote_wt_root = host_cfg.get("worktree_root") or os.environ.get("CREW_REMOTE_WORKTREE_ROOT") or None
+        eff_remote_repo = (remote_cwd or rt.get("remote_repo") or "").strip()
         ws_map: dict[str, dict[str, Any]] = {}
         for mn in names:
             if host == "local":
                 ws_map[mn] = workspace.create_workspace(sw.workspaces_dir, sid, mn, workspace_mode, repo_path)
             else:
-                ws_map[mn] = {"path": remote_cwd or "", "mode": workspace_mode, "branch": None}
+                ws_map[mn] = workspace.create_remote_workspace(
+                    host, sid, mn, workspace_mode, eff_remote_repo, worktree_root=remote_wt_root,
+                )
 
         # Post public brief on board
         board_text = f"@{name} {brief}"
@@ -311,9 +347,10 @@ def add_worker(
                 "host": host,
                 "parent": caller,
                 "depth": caller_depth + 1,
-                "workdir": ws_info.get("path") or repo_path,
-                "remote_cwd": remote_cwd or "",
+                "workdir": ws_info.get("path") or (eff_remote_repo if host != "local" else repo_path),
+                "remote_cwd": ws_info.get("path") or eff_remote_repo if host != "local" else "",
                 "workspace_info": ws_info,
+                "stuck_sec": stuck_sec,
                 "brief": full_brief,
                 "brief_seq": row["seq"],
                 "copy_info": copy_info,
@@ -389,8 +426,9 @@ def post_message(
         m_rt = rt.setdefault("members", {})
         if caller != "human" and caller not in members:
             raise CrewError(f"caller {caller!r} is not a member of this swarm")
-        if caller in members and members[caller].get("killed"):
-            raise CrewError(f"@{caller} is killed and cannot post")
+        if caller in members and (members[caller].get("killed") or members[caller].get("archived")):
+            st_lbl = "killed" if members[caller].get("killed") else "archived"
+            raise CrewError(f"@{caller} is {st_lbl} and cannot post")
 
         rows = sw.rows()
         reg = channels.registry(rows)
@@ -413,7 +451,7 @@ def post_message(
         updated_rows = rows + [row]
         rung: list[str] = []
         for mn, mm in members.items():
-            if mn == caller or mm.get("killed"):
+            if mn == caller or mm.get("killed") or mm.get("archived"):
                 continue
             info = m_rt.setdefault(mn, {})
             mode = mm.get("wake_mode", "mentions")
@@ -503,47 +541,58 @@ def read_board(
     limit: int = 20,
     seqs: list[int] | None = None,
     channel: str | None = None,
+    advance_cursor: bool = True,
 ) -> dict[str, Any]:
+    """Read board messages locklessly; persist last_read_seq only when writable and needed."""
     sw = _require_swarm(root, sid)
-    with sw.lock():
-        title, members = sw.load_members()
-        rows = sw.rows()
-        head = rows[-1]["seq"] if rows else 0
-        reg = channels.registry(rows)
-        if channel and channel not in ("*", "main") and channel not in {c["name"] for c in reg}:
-            raise CrewError(f"unknown channel #{channel}")
+    title, members = sw.load_members()
+    rows = sw.rows()
+    head = rows[-1]["seq"] if rows else 0
+    reg = channels.registry(rows)
+    if channel and channel not in ("*", "main") and channel not in {c["name"] for c in reg}:
+        raise CrewError(f"unknown channel #{channel}")
 
-        non_ctrl = [r for r in rows if not r.get("control")]
-        if channel == "*":
-            visible = non_ctrl
-        elif channel:
-            visible = [r for r in non_ctrl if (r.get("channel") or "main") == channel]
-        elif caller in members:
-            cset = channels.stored_channels(caller, members[caller].get("channels"), rows)
-            visible = [r for r in non_ctrl if channels.sees(caller, members[caller].get("role", "worker"), cset, r, reg)]
-        else:
-            visible = non_ctrl
+    non_ctrl = [r for r in rows if not r.get("control")]
+    if channel == "*":
+        visible = non_ctrl
+    elif channel:
+        visible = [r for r in non_ctrl if (r.get("channel") or "main") == channel]
+    elif caller in members:
+        cset = channels.stored_channels(caller, members[caller].get("channels"), rows)
+        visible = [r for r in non_ctrl if channels.sees(caller, members[caller].get("role", "worker"), cset, r, reg)]
+    else:
+        visible = non_ctrl
 
-        if seqs:
-            wanted = {int(s) for s in seqs}
-            page = [r for r in visible if r["seq"] in wanted]
-        elif since is not None:
-            page = [r for r in visible if r["seq"] > since][:limit]
-        else:
-            page = visible[-limit:]
+    if seqs:
+        wanted = {int(s) for s in seqs}
+        page = [r for r in visible if r["seq"] in wanted]
+    elif since is not None:
+        page = [r for r in visible if r["seq"] > since][:limit]
+    else:
+        page = visible[-limit:]
 
-        # Respect byte budget
-        newest = not seqs and since is None
-        fit = list(page)
-        while fit and sum(len(r.get("text", "").encode("utf-8")) + 120 for r in fit) > DEFAULT_READ_BUDGET:
-            fit = fit[1:] if newest else fit[:-1]
+    # Respect byte budget
+    newest = not seqs and since is None
+    fit = list(page)
+    while fit and sum(len(r.get("text", "").encode("utf-8")) + 120 for r in fit) > DEFAULT_READ_BUDGET:
+        fit = fit[1:] if newest else fit[:-1]
 
-        if fit and caller in members:
-            max_seq = max(r["seq"] for r in fit)
-            members[caller]["last_read_seq"] = max(members[caller].get("last_read_seq", 0), max_seq)
-            sw.save_members(title, members)
+    cursor_persisted = True
+    if advance_cursor and fit and caller in members:
+        max_seq = max(r["seq"] for r in fit)
+        if max_seq > int(members[caller].get("last_read_seq", 0)):
+            try:
+                with sw.lock():
+                    t2, m2 = sw.load_members()
+                    if caller in m2:
+                        m2[caller]["last_read_seq"] = max(int(m2[caller].get("last_read_seq", 0)), max_seq)
+                        sw.save_members(t2, m2)
+            except OSError:
+                cursor_persisted = False
 
     res: dict[str, Any] = {"messages": fit, "head": head}
+    if not cursor_persisted:
+        res["cursor_persisted"] = False
     if head == 0:
         res["note"] = "[board] nothing has been posted yet. Wait for messages rather than looping."
     elif len(fit) < len(page):
@@ -621,8 +670,8 @@ def switch_model(
         member = members[target]
         info = m_rt.setdefault(target, {})
         _check_owner(caller, target, info, "model")
-        if member.get("killed"):
-            raise CrewError(f"{target!r} was killed and cannot be revived")
+        if member.get("killed") or member.get("archived"):
+            raise CrewError(f"{target!r} is {'killed' if member.get('killed') else 'archived'} and cannot switch models")
         if target != "coordinator" and is_pid_alive(info.get("runner_pid")):
             raise CrewError(f"worker {target!r} is mid-turn; switch its model once status shows waiting/error/quota")
 
@@ -699,6 +748,102 @@ def kill_worker(
     return {"status": "killed", "targets": group, "keep_branch": keep_branch}
 
 
+def archive_worker(
+    root: Path,
+    sid: str,
+    caller: str,
+    target: str = "",
+    *,
+    archive_idle: bool = False,
+    keep_worktree: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Archive finished worker(s): free active slot, preserve git branch & commits, remove clean worktree."""
+    sw = _require_swarm(root, sid)
+    kept_dirty: list[str] = []
+    with sw.lock():
+        title, members = sw.load_members()
+        rt = sw.load_runtime()
+        m_rt = rt.setdefault("members", {})
+        if archive_idle:
+            if caller not in ("coordinator", "human"):
+                raise CrewError("only coordinator or human may archive all idle workers")
+            group = [
+                n for n, m in members.items()
+                if n != "coordinator"
+                and not m.get("killed")
+                and not m.get("archived")
+                and _derive_status(n, m, m_rt.get(n, {}), stuck_sec=_default_stuck_sec(root)) == "waiting"
+            ]
+        else:
+            group = [
+                n for n in members
+                if (n == target or re.fullmatch(re.escape(target) + r"-\d+", n))
+                and not members[n].get("killed")
+            ]
+            if not group:
+                raise CrewError(f"no active member named {target!r}")
+        for mn in group:
+            _check_owner(caller, mn, m_rt.get(mn, {}), "archive")
+        for mn in group:
+            info = m_rt.setdefault(mn, {})
+            drivers.terminate_worker_process(info)
+            rm = workspace.remove_workspace(
+                info.get("workspace_info"),
+                keep_branch=True,
+                keep_worktree=keep_worktree,
+                preserve_dirty=not force,
+            )
+            if rm.get("worktree_kept_dirty"):
+                kept_dirty.append(mn)
+            members[mn].update(
+                desired_state="ARCHIVED",
+                phase="ARCHIVED",
+                wake_mode="archived",
+                archived=True,
+            )
+            info.update(in_run=False, runner_pid=None, child_pid=None, wait=None, archived_at=utc())
+            sw.append_event(mn, {"type": "archived", "by": caller, "keep_worktree": keep_worktree, "kept_dirty": mn in kept_dirty})
+        sw.save_members(title, members)
+        sw.save_runtime(rt)
+    res: dict[str, Any] = {"status": "archived", "targets": group, "branches_preserved": True}
+    if kept_dirty:
+        res["worktree_kept_dirty"] = kept_dirty
+    return res
+
+
+def unarchive_worker(root: Path, sid: str, caller: str, target: str) -> dict[str, Any]:
+    """Restore an archived worker back to parked waiting status if active capacity allows."""
+    sw = _require_swarm(root, sid)
+    with sw.lock():
+        title, members = sw.load_members()
+        rt = sw.load_runtime()
+        m_rt = rt.setdefault("members", {})
+        if target not in members:
+            raise CrewError(f"no member named {target!r}")
+        if members[target].get("killed"):
+            raise CrewError(f"{target!r} was killed and cannot be unarchived")
+        if not members[target].get("archived"):
+            return {"status": "unchanged", "target": target}
+        _check_owner(caller, target, m_rt.get(target, {}), "unarchive")
+        live = sum(
+            1 for mn, mm in members.items()
+            if mn != "coordinator" and not mm.get("killed") and not mm.get("archived")
+        )
+        if live + 1 > MAX_LIVE_WORKERS:
+            raise CrewError(f"cannot unarchive {target!r}: swarm already has {live}/{MAX_LIVE_WORKERS} active workers")
+        members[target].update(
+            desired_state="RUNNING",
+            phase="RUNNING",
+            wake_mode="mentions",
+            archived=False,
+        )
+        sw.append_event(target, {"type": "unarchived", "by": caller})
+        sw.save_members(title, members)
+        sw.save_runtime(rt)
+    return {"status": "unarchived", "target": target}
+
+
 def task_op(
     root: Path,
     sid: str,
@@ -715,19 +860,19 @@ def task_op(
     """Optional atomic shared task table with expiring leases (invisible when unused)."""
     sw = _require_swarm(root, sid)
     ts = now()
+    if op == "list":
+        tasks = sw.load_tasks()
+        out = []
+        for t in tasks:
+            item = dict(t)
+            exp = float(t.get("lease_expires_at") or 0)
+            if t.get("status") == "claimed" and exp and exp < ts:
+                item["lease_expired"] = True
+            out.append(item)
+        return {"tasks": out}
     with sw.lock():
         tasks = sw.load_tasks()
         by_id = {t["id"]: t for t in tasks}
-
-        if op == "list":
-            out = []
-            for t in tasks:
-                item = dict(t)
-                exp = float(t.get("lease_expires_at") or 0)
-                if t.get("status") == "claimed" and exp and exp < ts:
-                    item["lease_expired"] = True
-                out.append(item)
-            return {"tasks": out}
 
         if op == "add":
             if not title.strip():
@@ -798,21 +943,23 @@ def channel_op(
     member: str | None = None,
 ) -> dict[str, Any]:
     sw = _require_swarm(root, sid)
+    if op == "list":
+        _, members = sw.load_members()
+        rows = sw.rows()
+        reg = channels.registry(rows)
+        out = [{"name": "main", "topic": "everyone", "created_by": "system", "archived": False, "members": len(members)}]
+        for c in reg:
+            cnt = sum(
+                1 for mn in members
+                if c["name"] in (channels.stored_channels(mn, members[mn].get("channels"), rows) or [])
+            )
+            out.append({**c, "members": cnt})
+        return {"channels": out}
     with sw.lock():
         title, members = sw.load_members()
         rows = sw.rows()
         reg = channels.registry(rows)
         by_name = {c["name"]: c for c in reg}
-
-        if op == "list":
-            out = [{"name": "main", "topic": "everyone", "created_by": "system", "archived": False, "members": len(members)}]
-            for c in reg:
-                cnt = sum(
-                    1 for mn in members
-                    if c["name"] in (channels.stored_channels(mn, members[mn].get("channels"), rows) or [])
-                )
-                out.append({**c, "members": cnt})
-            return {"channels": out}
 
         if not name:
             raise CrewError(f"channel name is required for {op}")
@@ -858,22 +1005,22 @@ def channel_op(
         raise CrewError(f"unknown channel op {op!r}; choose create, list, subscribe, unsubscribe, archive")
 
 
-def check_stall(root: Path, sid: str, *, idle_sec: int = 600) -> dict[str, Any]:
-    """On-demand health & stall check (zero daemon/cron)."""
+def check_stall(root: Path, sid: str, *, idle_sec: int | None = None) -> dict[str, Any]:
+    """On-demand lockless health & stall check (safe inside read-only sandboxes)."""
     sw = _require_swarm(root, sid)
-    with sw.lock():
-        _, members = sw.load_members()
-        rt = sw.load_runtime()
-        m_rt = rt.get("members", {})
-        rows = sw.rows()
-        reg = channels.registry(rows)
+    _, members = sw.load_members()
+    rt = sw.load_runtime()
+    m_rt = rt.get("members", {})
+    rows = sw.rows()
+    reg = channels.registry(rows)
 
+    eff_idle = int(idle_sec) if idle_sec is not None else _default_stuck_sec(root)
     ts = now()
     issues: list[dict[str, Any]] = []
     states: dict[str, str] = {}
     for mn, mm in members.items():
         info = m_rt.get(mn, {})
-        st = _derive_status(mn, mm, info)
+        st = _derive_status(mn, mm, info, stuck_sec=eff_idle)
         states[mn] = st
         if st == "error":
             issues.append({"kind": "error", "member": mn, "detail": info.get("last_error", "unknown error")})
@@ -881,10 +1028,15 @@ def check_stall(root: Path, sid: str, *, idle_sec: int = 600) -> dict[str, Any]:
             issues.append({"kind": "quota", "member": mn, "detail": info.get("last_error", "quota exhausted")})
         elif st == "stuck":
             silent = int(ts - float(info.get("last_event_at") or ts))
-            issues.append({"kind": "stuck", "member": mn, "detail": f"no events for {silent}s (>{idle_sec}s)"})
+            m_lim = int(info.get("stuck_sec") or eff_idle)
+            act = f" (during {info['activity']})" if info.get("activity") else ""
+            issues.append({"kind": "stuck", "member": mn, "detail": f"no events for {silent}s (>{m_lim}s){act}"})
 
-    # Detect unanswered @mentions when every live worker is idle
-    live_workers = [n for n, m in members.items() if n != "coordinator" and not m.get("killed")]
+    # Detect unanswered @mentions when every active worker is idle
+    live_workers = [
+        n for n, m in members.items()
+        if n != "coordinator" and not m.get("killed") and not m.get("archived")
+    ]
     all_idle = bool(live_workers) and all(states.get(n) != "working" for n in live_workers)
     if all_idle:
         non_ctrl = [r for r in rows if not r.get("control")]
@@ -913,16 +1065,17 @@ def check_stall(root: Path, sid: str, *, idle_sec: int = 600) -> dict[str, Any]:
     }
 
 
-def get_status(root: Path, sid: str, *, include_diffs: bool = True) -> dict[str, Any]:
+def get_status(root: Path, sid: str, *, include_diffs: bool = True, idle_sec: int | None = None) -> dict[str, Any]:
+    """Lockless atomic status snapshot (safe inside read-only sandboxes)."""
     sw = _require_swarm(root, sid)
-    with sw.lock():
-        meta = sw.load_meta()
-        title, members = sw.load_members()
-        rt = sw.load_runtime()
-        m_rt = rt.get("members", {})
-        rows = sw.rows()
-        head = rows[-1]["seq"] if rows else 0
-        reg = channels.registry(rows)
+    meta = sw.load_meta()
+    title, members = sw.load_members()
+    rt = sw.load_runtime()
+    m_rt = rt.get("members", {})
+    rows = sw.rows()
+    head = rows[-1]["seq"] if rows else 0
+    reg = channels.registry(rows)
+    eff_idle = int(idle_sec) if idle_sec is not None else _default_stuck_sec(root)
 
     post_counts: dict[str, int] = {}
     last_post: dict[str, dict[str, Any]] = {}
@@ -937,7 +1090,7 @@ def get_status(root: Path, sid: str, *, include_diffs: bool = True) -> dict[str,
     for mn in sorted(members, key=lambda k: (0 if k == "coordinator" else 1, k)):
         mm = members[mn]
         info = m_rt.get(mn, {})
-        st = _derive_status(mn, mm, info)
+        st = _derive_status(mn, mm, info, stuck_sec=eff_idle)
         ws_info = info.get("workspace_info") or {}
         if info.get("demo_diff"):
             diff = info["demo_diff"]
@@ -954,6 +1107,7 @@ def get_status(root: Path, sid: str, *, include_diffs: bool = True) -> dict[str,
             "host": info.get("host", "local"),
             "status": st,
             "killed": bool(mm.get("killed")),
+            "archived": bool(mm.get("archived")),
             "wake_mode": mm.get("wake_mode"),
             "wait_since": mm.get("wait_since", 0),
             "last_read_seq": mm.get("last_read_seq", 0),
@@ -1008,7 +1162,7 @@ def get_status(root: Path, sid: str, *, include_diffs: bool = True) -> dict[str,
                     e["via_all"] += 1
                     e["seqs"].append(r["seq"])
 
-    stall = check_stall(root, sid)
+    stall = check_stall(root, sid, idle_sec=eff_idle)
     tasks_list = task_op(root, sid, "coordinator", "list")["tasks"]
     return {
         "swarm_id": sid,

@@ -162,6 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("init", help="Create a new swarm")
     sp.add_argument("title", nargs="?", default="", help="Short swarm title")
     sp.add_argument("--repo", default=None, help="Target repo/working dir (default cwd)")
+    sp.add_argument("--remote-repo", default=None, help="Default git repo path on SSH remote hosts (used by --host --workspace share|branch)")
     sp.add_argument("--model", default=os.environ.get("CREW_MODEL", "coordinator"))
     sp.add_argument("--id", dest="swarm_id", default=None)
     sp.add_argument("--notify-orca", default=None, help="Orca mailbox to wake when @coordinator is mentioned (e.g. bot:Lead or orca_session_id:<id>)")
@@ -192,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--brief-file", default=None, help="Read assignment from file")
     sp.add_argument("--no-launch", action="store_true", help="Register without spawning background process")
     sp.add_argument("--parked", action="store_true", help="Register parked (waiting for first @mention; saves a cold-start wait turn)")
+    sp.add_argument("--stuck-sec", type=int, default=None, help="Per-worker silent threshold in seconds before flagging stuck (default 1800)")
 
     sp = sub.add_parser("post", help="Post a message to the board and auto-wake @mentioned workers")
     sp.add_argument("text", nargs="?", default=None, help="Message text, or `-` for stdin")
@@ -204,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=20)
     sp.add_argument("--seqs", default=None, help="Comma-separated sequence numbers (e.g. 1,3,5)")
     sp.add_argument("--channel", default=None)
+    sp.add_argument("--no-advance", action="store_true", help="Read-only inspection without advancing last_read_seq")
 
     sp = sub.add_parser("wait", help="Park and wait for @mentions (or any post with --any)")
     sp.add_argument("--since", type=int, default=None)
@@ -224,6 +227,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all", dest="kill_all", action="store_true", help="Emergency stop all live workers")
     sp.add_argument("--keep-branch", action="store_true", help="Keep the worker's git branch")
 
+    sp = sub.add_parser("archive", help="Archive finished worker(s): preserve git branch, free active slot")
+    sp.add_argument("target", nargs="?", default="")
+    sp.add_argument("--idle", dest="archive_idle", action="store_true", help="Archive all currently waiting workers")
+    sp.add_argument("--keep-worktree", action="store_true", help="Keep the checked-out worktree directory on disk")
+    sp.add_argument("--force", action="store_true", help="Remove worktree directory even if uncommitted changes exist")
+
+    sp = sub.add_parser("unarchive", help="Restore an archived worker to waiting status")
+    sp.add_argument("target", help="Worker name")
+
     sp = sub.add_parser("channel", help="Manage optional board channels")
     sp.add_argument("op", choices=("create", "list", "subscribe", "unsubscribe", "archive"))
     sp.add_argument("name", nargs="?", default=None)
@@ -240,7 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--note", default="")
 
     sp = sub.add_parser("check-stall", help="Check for errored, stuck, or unanswered idle workers")
-    sp.add_argument("--idle-sec", type=int, default=600)
+    sp.add_argument("--idle-sec", type=int, default=None, help="Silent threshold in seconds (default: policy.toml / CREW_STUCK_SEC / 1800)")
 
     sp = sub.add_parser("ui", help="Start the local Web Board UI (foreground or --bg daemon)")
     sp.add_argument("--port", type=int, default=8787)
@@ -288,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "init":
             res = engine.init_swarm(
-                root, title=args.title, repo=args.repo, model=args.model,
+                root, title=args.title, repo=args.repo, remote_repo=args.remote_repo, model=args.model,
                 swarm_id=args.swarm_id, notify_orca=args.notify_orca,
             )
             if args.as_json:
@@ -372,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
                 no_launch=args.no_launch,
                 parked=args.parked,
                 remote_cwd=args.remote_cwd,
+                stuck_sec=args.stuck_sec,
             )
             _print(res, True)
             return 0
@@ -384,7 +397,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "read":
             seqs = [int(x) for x in args.seqs.split(",") if x.strip()] if args.seqs else None
-            res = engine.read_board(root, sid, args.caller, since=args.since, limit=args.limit, seqs=seqs, channel=args.channel)
+            res = engine.read_board(
+                root, sid, args.caller, since=args.since, limit=args.limit,
+                seqs=seqs, channel=args.channel, advance_cursor=not args.no_advance,
+            )
             _print(res if args.as_json else _format_read(res), args.as_json)
             return 0
 
@@ -411,6 +427,23 @@ def main(argv: list[str] | None = None) -> int:
             if not args.kill_all and not args.target:
                 raise CrewError("specify a worker name or pass --all")
             res = engine.kill_worker(root, sid, args.caller, args.target, keep_branch=args.keep_branch, kill_all=args.kill_all)
+            _print(res, True)
+            return 0
+
+        if args.cmd == "archive":
+            if not args.archive_idle and not args.target:
+                raise CrewError("specify a worker name or pass --idle")
+            res = engine.archive_worker(
+                root, sid, args.caller, args.target,
+                archive_idle=args.archive_idle,
+                keep_worktree=args.keep_worktree,
+                force=args.force,
+            )
+            _print(res, True)
+            return 0
+
+        if args.cmd == "unarchive":
+            res = engine.unarchive_worker(root, sid, args.caller, args.target)
             _print(res, True)
             return 0
 

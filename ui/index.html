@@ -181,6 +181,7 @@
                 <option value="codex">codex</option>
                 <option value="agy">agy</option>
                 <option value="pi">pi</option>
+                <option value="dsh">dsh</option>
               </select>
               <input id="drawerSwitchModel" class="input input-sm" placeholder="空闲换模型（如 sonnet / gpt-5-codex / gemini-2.5-pro）" />
               <button id="drawerSwitchBtn" class="btn btn-ghost btn-sm">切换</button>
@@ -190,7 +191,10 @@
                 <input type="checkbox" id="drawerKeepBranch" checked />
                 <span>停止时保留 git 分支</span>
               </label>
-              <button id="drawerKillBtn" class="btn btn-danger btn-sm">停止并移除</button>
+              <div style="display:flex;gap:6px">
+                <button id="drawerArchiveBtn" class="btn btn-ghost btn-sm">归档(留分支)</button>
+                <button id="drawerKillBtn" class="btn btn-danger btn-sm">停止并移除</button>
+              </div>
             </div>
           </div>
 
@@ -226,6 +230,7 @@
                 <option value="codex">codex</option>
                 <option value="agy">agy</option>
                 <option value="pi">pi (DeepSeek/中转)</option>
+                <option value="dsh">dsh (DeepSeek Harness)</option>
               </select>
             </label>
           </div>

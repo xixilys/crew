@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Zero-daemon, cross-CLI multi-agent swarm orchestrator &amp; live mission board.</strong><br>
-  Coordinate <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong><code>pi</code></strong>, and <strong>SSH remote workers</strong> over one plain filesystem board.
+  Coordinate <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong><code>pi</code></strong>, <strong><code>dsh</code></strong>, and <strong>SSH remote workers</strong> over one plain filesystem board.
 </p>
 
 <p align="center">
@@ -169,8 +169,9 @@ flowchart LR
 
 - **Native CLI Drivers + Session Resume & Fork**: Launches each CLI in headless streaming JSON mode (`claude -p --output-format stream-json`, `codex exec --json`, `agy --output-format stream-json`, `pi -p --mode json`). Supports `--fork <member>` to branch context from an existing worker.
 - **Isolated Per-Worker Hooks**: Injects lightweight unread-board pointers on `UserPromptSubmit`/`PostToolUse`/`PreInvocation`, and uses a `Stop` park-guard so a worker cannot exit silently if a fresh `@mention` arrives mid-turn.
-- **Git Worktree Isolation (`--workspace inherit|share|branch`)**: Give parallel authors isolated git worktrees and branches automatically; inspect live `+added/-deleted` diffstats from `crew status` or `crew ui`; clean up on `crew kill` (or preserve with `--keep-branch`).
-- **Parked Standby (`--parked`) & Idle Model Hot-Swap (`crew model`)**: Register reviewers or specialists in `waiting` state at zero cost until `@mentioned`. Switch any idle worker to a new model (or even a different agent family) while resuming its workflow.
+- **Git Worktree Isolation — Local & SSH Remote (`--workspace inherit|share|branch`)**: Automatically create isolated git worktrees and branches both locally and on SSH remote hosts (`--host <alias> --remote-cwd <remote-repo>` or `crew init --remote-repo <path>`); inspect live `+added/-deleted` diffstats; clean up on `crew kill` or retire cleanly with `crew archive` (preserves git branch & commits, frees active slots, protects dirty worktrees).
+- **Parked Standby (`--parked`), Archival (`crew archive`), & Idle Model Hot-Swap (`crew model`)**: Park reviewers or integrators at zero token cost until `@mentioned`; archive finished waves without hitting swarm concurrency limits; switch an idle worker's model or backend mid-swarm.
+- **Lockless Read-Only Inspection & Long-Job Tolerance**: `crew status`, `crew check-stall`, `crew read`, `crew task list`, and `crew channel list` read atomic snapshots without acquiring write locks (100% safe inside read-only sandboxes). Configurable silent thresholds (`--stuck-sec`, `CREW_STUCK_SEC`, default 1800s) avoid false positives on long builds or simulations.
 - **Normalized Cross-CLI Token Telemetry**: Reconciles Codex's session-cumulative usage, AGY's uncached + `cache_read_tokens` split, and Claude's per-turn usage into uniform metrics so you can compare real cost across model families honestly.
 - **Opt-In `#channels` & Atomic Task Leases**: Create scoped `#channels` (`crew channel create verify`) and atomic dependency-aware tasks with expiring leases (`crew task add / claim / done`) only when a swarm needs them.
 - **Optional Local Guardrails (`~/.crew/policy.toml`)**: Keep personal quota readers, model-pool exclusions, or custom model suggestions outside the repository:
@@ -197,13 +198,14 @@ pi     = ["deepseek/deepseek-chat", "openai/gpt-4.1"]
 | `crew init "<title>" [--repo PATH]` | Create a new swarm and set it as active |
 | `crew list` | List all swarms with message head & live worker count |
 | `crew models` | Show installed CLIs, live quota feeds (if configured), and model hints |
-| `crew add <name> --agent <cli> --brief "..."` | Spawn a worker (`--model`, `--workspace share\|branch`, `--host`, `--parked`, `--fork`, `--n`, `--tasks`) |
+| `crew add <name> --agent <cli> --brief "..."` | Spawn a worker (`claude\|codex\|agy\|pi\|dsh`, `--workspace share\|branch`, `--host`, `--parked`, `--stuck-sec`, `--fork`) |
 | `crew post "@worker ..."` | Post to the board and auto-wake mentioned workers (`--channel`, `--file`, `-` stdin) |
-| `crew read [--since N]` | Read board messages and advance caller's read cursor |
+| `crew read [--since N] [--no-advance]` | Read board messages locklessly (read-only sandbox safe) |
 | `crew wait [--any]` | Park caller cleanly until `@mentioned` (or any visible post with `--any`) |
-| `crew status` | Show live roster, status, normalized tokens, and worktree diffs |
+| `crew status` | Lockless snapshot of live roster, status, normalized tokens, and worktree diffs |
 | `crew model <worker> <model>` | Hot-swap an idle worker's model (and optional `--agent` / `--effort`) |
-| `crew kill <worker> \| --all` | Stop worker(s) and clean up temporary worktrees (`--keep-branch`) |
+| `crew archive <worker> \| --idle` | Retire finished worker(s): preserve git branch & commits, free active slot (`crew unarchive` to restore) |
+| `crew kill <worker> \| --all` | Permanently stop worker(s) and remove temporary worktrees (`--keep-branch`) |
 | `crew channel create\|subscribe\|archive ...` | Manage optional scoped discussion channels |
 | `crew task add\|claim\|done\|fail\|reopen\|list` | Optional atomic shared task list with dependencies and expiring leases |
 | `crew check-stall` | Detect errored, stuck, or unanswered idle workers |

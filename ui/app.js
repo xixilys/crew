@@ -224,6 +224,20 @@ $("drawerSwitchBtn").onclick = async () => {
     showToast(`切换失败：${err.message}`, 4500);
   }
 };
+$("drawerArchiveBtn").onclick = async () => {
+  if (!state.drawerMember) return;
+  try {
+    const res = await api("/api/member/archive", {
+      method: "POST",
+      body: JSON.stringify({ swarm_id: state.swarmId, name: state.drawerMember }),
+    });
+    const extra = (res.worktree_kept_dirty || []).length ? "（有未提交改动，已保留工作目录）" : "";
+    showToast(`已归档 @${state.drawerMember}（分支已保留，名额已释放）${extra}`);
+    await loadSwarm();
+  } catch (err) {
+    showToast(`归档失败：${err.message}`, 4000);
+  }
+};
 $("drawerKillBtn").onclick = async () => {
   if (!state.drawerMember) return;
   const keepBranch = $("drawerKeepBranch").checked;
@@ -385,7 +399,7 @@ async function refreshAll(reconnect) {
 function renderAll() {
   const sw = state.swarm;
   if (!sw) return;
-  const liveWorkers = sw.members.filter((m) => !m.killed && m.name !== "coordinator");
+  const liveWorkers = sw.members.filter((m) => !m.killed && !m.archived && m.name !== "coordinator");
   const working = liveWorkers.filter((m) => m.status === "working").length;
   const waiting = liveWorkers.filter((m) => m.status === "waiting").length;
   const msgs = sw.messages.filter((m) => !m.control);
@@ -446,7 +460,7 @@ function renderFeed() {
   }
 
   // Member filter chips + composer quick @mentions
-  const names = sw.members.filter((m) => !m.killed).map((m) => m.name);
+  const names = sw.members.filter((m) => !m.killed && !m.archived).map((m) => m.name);
   const mfBar = $("memberFilterBar");
   mfBar.innerHTML = ["", ...names].map((n) => {
     const label = n === "" ? "全员" : `@${n}`;
@@ -532,17 +546,17 @@ function renderFeed() {
   if (state.follow) list.scrollTop = list.scrollHeight;
 }
 
-const AGENT_ICON = { claude: "✦", codex: "⌘", agy: "◈", pi: "⚡", coordinator: "◎", human: "●" };
+const AGENT_ICON = { claude: "✦", codex: "⌘", agy: "◈", pi: "⚡", dsh: "◆", coordinator: "◎", human: "●" };
 
 function renderMembers() {
   const sw = state.swarm;
   if (!sw) return;
-  const killedCount = sw.members.filter((m) => m.killed).length;
-  $("killedLabel").textContent = `显示已停止 (${killedCount})`;
+  const retiredCount = sw.members.filter((m) => m.killed || m.archived).length;
+  $("killedLabel").textContent = `显示已停止/归档 (${retiredCount})`;
 
   // Render KPI summary strip
   const workers = sw.members.filter((m) => m.name !== "coordinator");
-  const liveW = workers.filter((m) => !m.killed);
+  const liveW = workers.filter((m) => !m.killed && !m.archived);
   const totTurns = workers.reduce((a, m) => a + (m.turns || 0), 0);
   const totIn = workers.reduce((a, m) => a + ((m.tokens || {}).input || 0), 0);
   const totCached = workers.reduce((a, m) => a + ((m.tokens || {}).cached || 0), 0);
@@ -576,7 +590,7 @@ function renderMembers() {
     </div>
   `;
 
-  const list = sw.members.filter((m) => state.showKilled || !m.killed);
+  const list = sw.members.filter((m) => state.showKilled || (!m.killed && !m.archived));
   const grid = $("membersGrid");
   grid.innerHTML = list.map((m) => {
     const tk = m.tokens || {};
@@ -599,7 +613,7 @@ function renderMembers() {
       : (m.last_error ? `<div class="error-line">✕ ${esc(m.last_error)}</div>` : "");
     const icon = AGENT_ICON[m.agent] || "●";
     return `
-      <div class="member-card ${m.killed ? "killed" : ""}" data-member="${esc(m.name)}">
+      <div class="member-card ${m.killed || m.archived ? "killed" : ""}" data-member="${esc(m.name)}">
         <div class="member-top">
           <div class="member-id">
             <span class="status-dot ${esc(m.status)}"></span>
