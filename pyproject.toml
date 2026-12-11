@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crew-swarm"
+version = "0.1.0"
+description = "Zero-daemon multi-agent swarm CLI & live visual board for Claude Code, Codex, Antigravity, pi, and SSH remotes"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "xixilys" }]
+keywords = ["multi-agent", "swarm", "claude-code", "codex", "antigravity", "coding-agent", "cli"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/xixilys/crew"
+Repository = "https://github.com/xixilys/crew"
+Issues = "https://github.com/xixilys/crew/issues"
+
+[project.scripts]
+crew = "crew.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["crew*"]

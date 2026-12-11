@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>crew — Multi-Agent Swarm Board</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230c0d10'/><text x='16' y='22' text-anchor='middle' font-size='18' fill='%2360a5fa'>◈</text></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Sticky Header (2 compact rows) -->
+    <header class="topbar">
+      <div class="topbar-row1">
+        <div class="brand">
+          <span class="brand-mark">◈</span>
+          <span class="brand-name">crew</span>
+          <span class="brand-pill">SWARM BOARD</span>
+          <select id="swarmSelect" class="swarm-select" title="Switch swarm"></select>
+          <button id="newSwarmBtn" class="btn btn-ghost btn-sm" title="Create new swarm">+ 新建</button>
+        </div>
+        <div class="topbar-right">
+          <span id="liveBadge" class="live-pill"><span class="dot"></span><span id="liveText">连接中</span></span>
+          <span id="metaSummary" class="meta-summary"></span>
+          <button id="refreshBtn" class="btn btn-ghost btn-sm" title="刷新">↻</button>
+          <button id="themeBtn" class="btn btn-ghost btn-sm" title="切换明暗主题">◐</button>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="feed" role="tab">动态 <span class="tab-count" id="countFeed">0</span></button>
+        <button class="tab" data-tab="members" role="tab">成员 <span class="tab-count" id="countMembers">0</span></button>
+        <button class="tab" data-tab="graph" role="tab">关系图</button>
+        <button class="tab" data-tab="overview" role="tab">概览与额度 <span class="tab-badge hidden" id="badgeAlerts">0</span></button>
+      </nav>
+    </header>
+
+    <!-- Main Viewport -->
+    <main class="main-area">
+      <!-- Empty State -->
+      <section id="emptyState" class="empty-state hidden">
+        <div class="empty-icon">◈</div>
+        <h2>还没有活跃的蜂群</h2>
+        <p>在终端运行 <code>crew init "任务名"</code> 或点击上方 <strong>+ 新建</strong> 开启多 Agent 协作。</p>
+      </section>
+
+      <!-- TAB 1: FEED -->
+      <section id="tab-feed" class="tab-pane active">
+        <div class="feed-toolbar">
+          <input id="feedSearch" class="input input-sm" type="search" placeholder="搜索消息、@提及、#序号..." />
+          <div id="channelFilterBar" class="chip-group"></div>
+          <div id="memberFilterBar" class="chip-group"></div>
+          <label class="toggle-inline">
+            <input type="checkbox" id="followToggle" checked />
+            <span>跟随最新</span>
+          </label>
+        </div>
+
+        <div id="feedList" class="feed-list"></div>
+
+        <form id="composerForm" class="composer">
+          <div class="composer-top">
+            <div class="composer-quick" id="quickMentions"></div>
+            <select id="composerChannel" class="select-sm hidden" title="发帖频道"></select>
+          </div>
+          <div class="composer-row">
+            <textarea id="composerInput" rows="2" placeholder="以人类身份发帖或 @某成员 唤醒它…（⌘/Ctrl + Enter 发送）"></textarea>
+            <button type="submit" class="btn btn-primary" id="composerSendBtn">发送</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- TAB 2: MEMBERS -->
+      <section id="tab-members" class="tab-pane">
+        <div class="pane-toolbar">
+          <div class="toolbar-left">
+            <label class="toggle-inline">
+              <input type="checkbox" id="showKilledToggle" />
+              <span id="killedLabel">显示已停止 (0)</span>
+            </label>
+          </div>
+          <button id="openAddWorkerBtn" class="btn btn-primary btn-sm">+ 添加工人</button>
+        </div>
+        <div id="kpiStrip" class="kpi-strip"></div>
+        <div id="membersGrid" class="members-grid"></div>
+      </section>
+
+      <!-- TAB 3: GRAPH -->
+      <section id="tab-graph" class="tab-pane">
+        <div class="pane-toolbar graph-toolbar">
+          <div class="toolbar-left">
+            <button id="replayPlayBtn" class="btn btn-ghost btn-sm">▶ 回放</button>
+            <input id="replaySlider" type="range" min="0" max="0" value="0" class="replay-slider" />
+            <span id="replayLabel" class="mono muted">Live</span>
+            <button id="replayLiveBtn" class="btn btn-ghost btn-sm">实时</button>
+            <select id="replaySpeed" class="select-sm">
+              <option value="900">1×</option>
+              <option value="450">2×</option>
+            </select>
+          </div>
+          <div class="toolbar-right">
+            <label class="toggle-inline">
+              <input type="checkbox" id="expandAllToggle" />
+              <span>展开 @all</span>
+            </label>
+            <button id="resetLayoutBtn" class="btn btn-ghost btn-sm">复原排布</button>
+          </div>
+        </div>
+        <div class="graph-stage" id="graphStage">
+          <svg id="graphSvg" class="graph-svg"></svg>
+          <div id="graphHoverCard" class="hover-card hidden"></div>
+          <div id="replayPreview" class="replay-preview hidden"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: OVERVIEW & QUOTAS -->
+      <section id="tab-overview" class="tab-pane">
+        <div class="overview-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>蜂群概览</h3>
+              <div class="btn-row">
+                <button id="runStallCheckBtn" class="btn btn-ghost btn-sm">检查卡死/异常</button>
+                <button id="killAllBtn" class="btn btn-danger btn-sm" title="急停所有在跑工人（保留分支）">全部停止</button>
+              </div>
+            </div>
+            <div class="overview-meta" id="overviewMeta"></div>
+            <div id="stallAlerts" class="alerts-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>实时额度（Mac / WSL）</h3>
+              <span id="quotaUpdated" class="muted mono"></span>
+            </div>
+            <div id="quotaList" class="quota-list"></div>
+            <div id="guardrailsList" class="guardrails"></div>
+          </div>
+
+          <div class="card card-wide hidden" id="tasksCard">
+            <div class="card-head">
+              <h3>共享任务表（原子认领 / 过期租约）</h3>
+            </div>
+            <div id="tasksSummary" class="ws-summary"></div>
+          </div>
+
+          <div class="card card-wide">
+            <div class="card-head">
+              <h3>工作区与分支改动汇总</h3>
+            </div>
+            <div id="workspaceSummary" class="ws-summary"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Slide-Over Member Detail Drawer -->
+    <aside id="memberDrawer" class="drawer hidden">
+      <div class="drawer-backdrop" id="drawerBackdrop"></div>
+      <div class="drawer-panel">
+        <div class="drawer-head">
+          <div>
+            <h2 id="drawerName">@worker</h2>
+            <div id="drawerSub" class="muted mono"></div>
+          </div>
+          <button id="drawerClose" class="btn btn-ghost btn-sm">✕</button>
+        </div>
+        <div class="drawer-body">
+          <div class="cockpit-grid" id="drawerCockpit"></div>
+
+          <div class="drawer-actions card">
+            <h4>快捷控制</h4>
+            <div class="action-row">
+              <input id="drawerNudgeInput" class="input input-sm" placeholder="直接发消息给此成员并唤醒…" />
+              <button id="drawerNudgeBtn" class="btn btn-primary btn-sm">发话</button>
+            </div>
+            <div class="action-row">
+              <select id="drawerSwitchAgent" class="select-sm">
+                <option value="">保持原后端</option>
+                <option value="claude">claude</option>
+                <option value="codex">codex</option>
+                <option value="agy">agy</option>
+                <option value="pi">pi</option>
+              </select>
+              <input id="drawerSwitchModel" class="input input-sm" placeholder="空闲换模型（如 sonnet / gpt-5-codex / gemini-2.5-pro）" />
+              <button id="drawerSwitchBtn" class="btn btn-ghost btn-sm">切换</button>
+            </div>
+            <div class="action-row space-between">
+              <label class="toggle-inline">
+                <input type="checkbox" id="drawerKeepBranch" checked />
+                <span>停止时保留 git 分支</span>
+              </label>
+              <button id="drawerKillBtn" class="btn btn-danger btn-sm">停止并移除</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h4>实时工具轨迹与输出</h4>
+              <label class="toggle-inline">
+                <input type="checkbox" id="drawerRawToggle" />
+                <span>原始日志</span>
+              </label>
+            </div>
+            <div id="drawerTimeline" class="timeline"></div>
+            <pre id="drawerRawLog" class="raw-log hidden"></pre>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Add Worker Modal -->
+    <div id="addWorkerModal" class="modal hidden">
+      <div class="modal-backdrop" data-close-modal="addWorkerModal"></div>
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3>添加新工人</h3>
+          <button class="btn btn-ghost btn-sm" data-close-modal="addWorkerModal">✕</button>
+        </div>
+        <form id="addWorkerForm" class="modal-form">
+          <div class="form-row-2">
+            <label>名字 <input name="name" class="input" required placeholder="如 coder-a" pattern="[a-z0-9][a-z0-9_-]{0,23}" /></label>
+            <label>后端
+              <select name="agent" class="input">
+                <option value="claude">claude (自动禁 Agent)</option>
+                <option value="codex">codex</option>
+                <option value="agy">agy</option>
+                <option value="pi">pi (DeepSeek/中转)</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row-2">
+            <label>模型 <input name="model" class="input" placeholder="如 sonnet / gpt-5-codex / gemini-2.5-pro" /></label>
+            <label>机器
+              <input name="host" class="input" value="local" placeholder="local 或 SSH 别名（如 gpu-box / wsl）" />
+            </label>
+          </div>
+          <div class="form-row-2">
+            <label>工作区隔离
+              <select name="workspace" class="input">
+                <option value="inherit">inherit (共享当前目录)</option>
+                <option value="share">share (独立 worktree 含未提交)</option>
+                <option value="branch">branch (独立干净 worktree)</option>
+              </select>
+            </label>
+            <label>从已有成员分叉（可选）
+              <select name="fork" id="addWorkerForkSelect" class="input">
+                <option value="">不分叉（冷启动）</option>
+              </select>
+            </label>
+          </div>
+          <label>任务书（会公开发布到留言板）
+            <textarea name="brief" class="input" rows="4" required placeholder="写清目标、范围和验收标准；让它完工后 @coordinator"></textarea>
+          </label>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="addWorkerModal">取消</button>
+            <button type="submit" class="btn btn-primary">启动工人</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- New Swarm Modal -->
+    <div id="newSwarmModal" class="modal hidden">
+      <div class="modal-backdrop" data-close-modal="newSwarmModal"></div>
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3>新建蜂群</h3>
+          <button class="btn btn-ghost btn-sm" data-close-modal="newSwarmModal">✕</button>
+        </div>
+        <form id="newSwarmForm" class="modal-form">
+          <label>标题 <input name="title" class="input" required placeholder="如：重构解析器 + 独立验测" /></label>
+          <label>仓库路径（留空用当前目录） <input name="repo" class="input" placeholder="/path/to/your/repo" /></label>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="newSwarmModal">取消</button>
+            <button type="submit" class="btn btn-primary">创建</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
