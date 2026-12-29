@@ -11,15 +11,6 @@ from typing import Any
 from .state import CrewError
 
 
-def is_git_repo(path: str | Path) -> bool:
-    res = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--git-dir"],
-        capture_output=True,
-        text=True,
-    )
-    return res.returncode == 0
-
-
 def git_root(path: str | Path) -> str | None:
     res = subprocess.run(
         ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
@@ -276,8 +267,6 @@ def diff_summary(work_path: str | None, base_commit: str | None = None) -> dict[
     """Return {files: [{path, added, deleted}], total_added, total_deleted, untracked: [...]}."""
     empty = {"files": [], "total_added": 0, "total_deleted": 0, "untracked": []}
     if not work_path or not Path(work_path).is_dir():
-        return empty
-    if not is_git_repo(work_path):
         return empty
     ref = base_commit or "HEAD"
     res = subprocess.run(
