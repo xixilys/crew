@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -157,3 +159,13 @@ def test_quota_parsing_and_guardrails(tmp_path: Path, monkeypatch):
     by_id = {p["id"]: p for p in q["pools"]}
     assert by_id["codex:plus"]["windows"]["weekly"]["remaining_pct"] == 60.0
     assert by_id["agy-local:gemini"]["windows"]["weekly"]["remaining_pct"] == 80.0
+
+
+def test_cli_import_does_not_load_web_server_stack():
+    code = (
+        "import sys, crew.cli; "
+        "print(','.join(m for m in ('crew.server', 'crew.demo', 'http.server', 'urllib.request') if m in sys.modules))"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+    assert res.stdout.strip() == ""

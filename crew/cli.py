@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import demo, drivers, engine, hooks, quota, server
+# server and demo are imported by the commands that use them: server pulls in http.server and
+# urllib.request, which every `crew read/post/hook` call would otherwise pay for.
+from . import drivers, engine, hooks, quota
 from .state import CrewError, current_swarm_id, data_dir, list_swarms
 
 
@@ -329,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "demo":
+            from . import demo
+
             res = demo.seed_demo_swarm(root, swarm_id=args.swarm_id)
             if args.as_json:
                 _print(res, True)
@@ -338,6 +342,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "ui":
+            from . import server
+
             if args.ui_status:
                 st = server.ui_status(root)
                 _print(st if args.as_json else (f"crew ui running (pid={st['pid']}): {st['url']}" if st["running"] else "crew ui is not running"), args.as_json)
